@@ -72,6 +72,7 @@ _SECURITY_DESCRIPTOR_REVISION = 1
 _ACL_SIZE_INFORMATION_CLASS = 2
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_DENIED_ACE_TYPE = 1
+_INHERIT_ONLY_ACE = 0x08
 _FILE_READ_DATA = 0x00000001
 _FILE_EXECUTE = 0x00000020
 _GENERIC_READ = 0x80000000
@@ -580,6 +581,7 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
     single_dirs: list[Path] = []
     targets: list[tuple[str, str]] = []
     seen_single: set[Path] = set()
+    seen_targets: set[tuple[str, str]] = set()
 
     def _add_single(d: Path) -> None:
         r = d.resolve(strict=False)
@@ -587,31 +589,37 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
             seen_single.add(r)
             single_dirs.append(d)
 
+    def _add_target(spec: str, perm: str) -> None:
+        key = (spec.lower(), perm)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append((spec, perm))
+
     for py_root in _python_roots():
         _add_single(py_root)
         py_exe = py_root / "python.exe"
         if py_exe.is_file():
-            targets.append((str(py_exe), "(RX)"))
+            _add_target(str(py_exe), "(RX)")
         if any(py_root.glob("*.dll")):
-            targets.append((str(py_root / "*.dll"), "(RX)"))
+            _add_target(str(py_root / "*.dll"), "(RX)")
         dlls_dir = py_root / "DLLs"
         if dlls_dir.is_dir():
-            targets.append((str(dlls_dir), "(OI)(CI)(RX)"))
+            _add_target(str(dlls_dir), "(OI)(CI)(RX)")
         lib_dir = py_root / "Lib"
         if lib_dir.is_dir():
             _add_single(lib_dir)
             if any(lib_dir.glob("*.py")):
-                targets.append((str(lib_dir / "*.py"), "(RX)"))
+                _add_target(str(lib_dir / "*.py"), "(RX)")
             for sub in lib_dir.iterdir():
                 if sub.is_dir() and sub.name not in _SKIP_STDLIB_DIRS:
-                    targets.append((str(sub), "(OI)(CI)(RX)"))
+                    _add_target(str(sub), "(OI)(CI)(RX)")
             sp_dir = lib_dir / "site-packages"
             if sp_dir.is_dir():
                 _add_single(sp_dir)
                 for pkg in _ALLOWED_SITE_PKGS:
                     pkg_dir = sp_dir / pkg
                     if pkg_dir.is_dir():
-                        targets.append((str(pkg_dir), "(OI)(CI)(RX)"))
+                        _add_target(str(pkg_dir), "(OI)(CI)(RX)")
 
     # Support pip --user (%APPDATA%\Python\Python3XX\site-packages) and venv site-packages
     for extra_sp in _extra_site_packages():
@@ -619,14 +627,14 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
         for pkg in _ALLOWED_SITE_PKGS:
             pkg_dir = extra_sp / pkg
             if pkg_dir.is_dir():
-                targets.append((str(pkg_dir), "(OI)(CI)(RX)"))
+                _add_target(str(pkg_dir), "(OI)(CI)(RX)")
 
     # Non-inheriting RX on base_dir lets Python open explicit allowlisted .py files inside base_dir
     _add_single(base_dir)
     for rel in _WORKER_READONLY_FILES:
         fp = base_dir / rel
         if fp.is_file():
-            targets.append((str(fp), "(RX)"))
+            _add_target(str(fp), "(RX)")
     return single_dirs, targets
 
 
@@ -684,6 +692,8 @@ def _path_has_appcontainer_rx(path: Path, sid_str: str) -> bool:
             if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or not p_ace.value:
                 continue
             ace = ctypes.cast(p_ace, ctypes.POINTER(ACCESS_ACE)).contents
+            if int(ace.Header.AceFlags) & _INHERIT_ONLY_ACE:
+                continue
             ace_type = int(ace.Header.AceType)
             if ace_type not in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
                 continue

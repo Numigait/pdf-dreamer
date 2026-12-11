@@ -2101,11 +2101,20 @@ print("PARENT_ISOLATION_OK")
             def sandbox_call(self, op, params=None, blobs=None, timeout=60.0):
                 return self._handler(op, params or {}, blobs or [])
 
-        # > 200 OCR pages cap -> HTTP 413
-        srv_201 = _FakeSrv(lambda op, p, b: ({"page_count": 201}, []) if op == "inspect_pdf" else ({}, []))
-        with self.assertRaises(app_mod._ApiError) as cm_413:
-            app_mod._run_parent_ocr_if_needed(srv_201, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR")
-        self.assertEqual(cm_413.exception.status, 413)
+        # > 200 OCR pages cap (including hostile 100M page_count) -> HTTP 413 without OOM allocation
+        for huge_count in (201, 100_000_000):
+            srv_big = _FakeSrv(
+                lambda op, p, b, c=huge_count: ({"page_count": c}, []) if op == "inspect_pdf" else ({}, [])
+            )
+            with self.assertRaises(app_mod._ApiError) as cm_413:
+                app_mod._run_parent_ocr_if_needed(srv_big, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR")
+            self.assertEqual(cm_413.exception.status, 413)
+
+        # Negative page_count from compromised worker -> HTTP 502
+        srv_neg = _FakeSrv(lambda op, p, b: ({"page_count": -5}, []) if op == "inspect_pdf" else ({}, []))
+        with self.assertRaises(app_mod._ApiError) as cm_neg:
+            app_mod._run_parent_ocr_if_needed(srv_neg, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR")
+        self.assertEqual(cm_neg.exception.status, 502)
 
         # Hostile worker returning more items than batch -> HTTP 502
         srv_over = _FakeSrv(
@@ -2181,7 +2190,7 @@ print("PARENT_ISOLATION_OK")
             bridge.close()
 
         # 3. Locale-independent Win32 binary DACL check + non-admin Python install + pip --user / venv support
-        self.assertTrue(sandbox_win._system32_exe("icacls.exe").lower().endswith("icacls.exe"))
+        self.assertTrue(sandbox_win._system32_exe("icacls.exe").lower().endswith(r"system32\icacls.exe"))
         psid, sid_str, _ = sandbox_win._get_or_create_appcontainer_sid(create_if_missing=True)
         try:
             _, advapi32, _ = sandbox_win._win32()
@@ -2242,6 +2251,53 @@ print("PARENT_ISOLATION_OK")
                 single_dirs, icacls_targets = sandbox_win._acl_targets(ROOT)
                 self.assertIn(fake_user_sp.resolve(), [d.resolve() for d in single_dirs])
                 self.assertTrue(any(str(fake_user_sp.resolve() / "fitz") == t[0] for t in icacls_targets))
+
+        # Verify sandbox_worker.py isolates fd 1 IPC stdout from stray prints AND keeps _BASE_DIR > --extra-site > base_prefix
+        with tempfile.TemporaryDirectory() as extra_tmp:
+            extra_dir = Path(extra_tmp) / "extra_sp"
+            extra_dir.mkdir()
+            probe_proc = subprocess.Popen(
+                [str(sandbox_win._resolve_worker_python()), "-S", "-B", "-I", str(ROOT / "sandbox_worker.py"), "--extra-site", str(extra_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(ROOT),
+            )
+            try:
+                assert probe_proc.stdin is not None and probe_proc.stdout is not None
+                sandbox_win.write_frame(probe_proc.stdin, {"op": "ping", "params": {}}, [])
+                resp_meta, _ = sandbox_win.read_frame(probe_proc.stdout)
+                self.assertTrue(resp_meta.get("ok"), msg=str(resp_meta))
+                self.assertTrue(resp_meta.get("data", {}).get("sandboxed"))
+            finally:
+                probe_proc.terminate()
+                probe_proc.wait(timeout=5)
+                if probe_proc.stdin:
+                    probe_proc.stdin.close()
+                if probe_proc.stdout:
+                    probe_proc.stdout.close()
+                if probe_proc.stderr:
+                    probe_proc.stderr.close()
+
+            # Also verify sys.path priority order directly when --extra-site is passed
+            order_code = (
+                "import sys; from pathlib import Path; "
+                "ns = {'__name__': 'not_main', '__file__': sys.argv[1]}; "
+                "sys.argv = [sys.argv[1], '--extra-site', sys.argv[2]]; "
+                "src = Path(ns['__file__']).read_text(encoding='utf-8').split('import io', 1)[0]; "
+                "exec(src, ns); "
+                "b_idx = sys.path.index(str(Path(ns['__file__']).resolve().parent)); "
+                "e_idx = sys.path.index(str(Path(sys.argv[2]))); "
+                "s_idx = sys.path.index(str(Path(sys.base_prefix) / 'Lib' / 'site-packages')); "
+                "assert b_idx < e_idx < s_idx, (b_idx, e_idx, s_idx, sys.path[:5])"
+            )
+            order_res = subprocess.run(
+                [sys.executable, "-S", "-B", "-I", "-c", order_code, str(ROOT / "sandbox_worker.py"), str(extra_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(order_res.returncode, 0, msg=f"STDOUT={order_res.stdout}\nSTDERR={order_res.stderr}")
 
 
 if __name__ == "__main__":

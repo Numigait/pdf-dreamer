@@ -1,10 +1,25 @@
 """Isolated PyMuPDF worker executed inside a 0-capability Windows AppContainer."""
 from __future__ import annotations
 
+import msvcrt
+import os
 from pathlib import Path
 import sys
+from typing import Any
 
-# Configure paths without executing site.py (-S -B -I flags)
+# Isolate binary IPC stdout on a private duplicated fd BEFORE importing third-party libs
+# (e.g. PyMuPDF deprecation prints to stdout) so stray stdout output goes to stderr.
+if __name__ == "__main__":
+    _IPC_OUT_FD = os.dup(1)
+    os.dup2(2, 1)
+    msvcrt.setmode(_IPC_OUT_FD, os.O_BINARY)
+    _IPC_STDOUT: Any = os.fdopen(_IPC_OUT_FD, "wb", buffering=0)
+    sys.stdout = sys.stderr
+else:
+    _IPC_STDOUT = None
+
+# Configure paths without executing site.py (-S -B -I flags).
+# Strict priority: _BASE_DIR > --extra-site > sys.prefix\Lib\site-packages > sys.base_prefix\Lib\site-packages.
 _BASE_DIR = Path(__file__).resolve().parent
 _CANDIDATE_PATHS = [str(_BASE_DIR)]
 _argv_iter = iter(sys.argv[1:])
@@ -18,16 +33,14 @@ for _prefix in (sys.prefix, sys.base_prefix):
         _sp = str(Path(_prefix) / "Lib" / "site-packages")
         if _sp not in _CANDIDATE_PATHS:
             _CANDIDATE_PATHS.append(_sp)
-for _p in _CANDIDATE_PATHS:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+for _p in reversed(_CANDIDATE_PATHS):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
 import io
 import json
-import msvcrt
-import os
 import struct
-from typing import Any
 
 import fitz
 
@@ -340,9 +353,12 @@ _OPS = {
 
 def main() -> None:
     msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
     stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
+    if _IPC_STDOUT is not None:
+        stdout = _IPC_STDOUT
+    else:
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+        stdout = sys.stdout.buffer
     while True:
         try:
             meta, blobs = read_frame(stdin)

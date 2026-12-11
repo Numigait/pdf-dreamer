@@ -200,7 +200,15 @@ def _run_parent_ocr_if_needed(
     clean_lang = ocr_mod.validate_ocr_lang(ocr_lang)
     if page_indices is None:
         insp_meta, _ = server.sandbox_call("inspect_pdf", {}, [pdf_bytes])
-        target_indices = list(range(int(insp_meta.get("page_count") or 0)))
+        try:
+            page_count = int(insp_meta.get("page_count") or 0)
+        except (TypeError, ValueError) as exc:
+            raise _ApiError(502, "Nombre de pages OCR invalide reçu depuis la sandbox.") from exc
+        if page_count < 0:
+            raise _ApiError(502, "Nombre de pages OCR invalide reçu depuis la sandbox.")
+        if page_count > _MAX_OCR_PAGES:
+            raise _ApiError(413, f"OCR local plafonné à {_MAX_OCR_PAGES} pages par opération.")
+        target_indices = list(range(page_count))
     else:
         seen_idx: set[int] = set()
         target_indices = []
@@ -209,8 +217,8 @@ def _run_parent_ocr_if_needed(
             if idx >= 0 and idx not in seen_idx:
                 seen_idx.add(idx)
                 target_indices.append(idx)
-    if len(target_indices) > _MAX_OCR_PAGES:
-        raise _ApiError(413, f"OCR local plafonné à {_MAX_OCR_PAGES} pages par opération.")
+                if len(target_indices) > _MAX_OCR_PAGES:
+                    raise _ApiError(413, f"OCR local plafonné à {_MAX_OCR_PAGES} pages par opération.")
 
     precomputed: dict[str, Any] = {}
     import subprocess
