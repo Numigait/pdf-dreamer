@@ -21,29 +21,38 @@ namespace PDFDreamerLauncher
         private static string FindPythonw()
         {
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrEmpty(localAppData))
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string[] searchBases = new[]
             {
-                string pyBase = Path.Combine(localAppData, "Programs", "Python");
-                if (Directory.Exists(pyBase))
+                string.IsNullOrEmpty(localAppData) ? string.Empty : Path.Combine(localAppData, "Programs", "Python"),
+                programFiles ?? string.Empty,
+                programFilesX86 ?? string.Empty,
+            };
+
+            foreach (string pyBase in searchBases)
+            {
+                if (string.IsNullOrEmpty(pyBase) || !Directory.Exists(pyBase))
                 {
-                    string[] dirs = Directory.GetDirectories(pyBase, "Python3*");
-                    Array.Sort(dirs, (a, b) =>
+                    continue;
+                }
+                string[] dirs = Directory.GetDirectories(pyBase, "Python3*");
+                Array.Sort(dirs, (a, b) =>
+                {
+                    int va = ParsePythonMinor(Path.GetFileName(a));
+                    int vb = ParsePythonMinor(Path.GetFileName(b));
+                    if (va != vb)
                     {
-                        int va = ParsePythonMinor(Path.GetFileName(a));
-                        int vb = ParsePythonMinor(Path.GetFileName(b));
-                        if (va != vb)
-                        {
-                            return vb.CompareTo(va);
-                        }
-                        return string.Compare(b, a, StringComparison.OrdinalIgnoreCase);
-                    });
-                    foreach (string d in dirs)
+                        return vb.CompareTo(va);
+                    }
+                    return string.Compare(b, a, StringComparison.OrdinalIgnoreCase);
+                });
+                foreach (string d in dirs)
+                {
+                    string cand = Path.Combine(d, "pythonw.exe");
+                    if (File.Exists(cand))
                     {
-                        string cand = Path.Combine(d, "pythonw.exe");
-                        if (File.Exists(cand))
-                        {
-                            return cand;
-                        }
+                        return cand;
                     }
                 }
             }

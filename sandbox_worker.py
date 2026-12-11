@@ -7,6 +7,12 @@ import sys
 # Configure paths without executing site.py (-S -B -I flags)
 _BASE_DIR = Path(__file__).resolve().parent
 _CANDIDATE_PATHS = [str(_BASE_DIR)]
+_argv_iter = iter(sys.argv[1:])
+for _arg in _argv_iter:
+    if _arg == "--extra-site":
+        _extra = next(_argv_iter, "")
+        if _extra and Path(_extra).is_dir() and _extra not in _CANDIDATE_PATHS:
+            _CANDIDATE_PATHS.append(_extra)
 for _prefix in (sys.prefix, sys.base_prefix):
     if _prefix:
         _sp = str(Path(_prefix) / "Lib" / "site-packages")

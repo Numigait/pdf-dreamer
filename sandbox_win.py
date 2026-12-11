@@ -8,6 +8,7 @@ import json
 import msvcrt
 import os
 from pathlib import Path
+import site
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ APPCONTAINER_DESC = "Sandbox sans reseau ni acces disque pour lecture PDF PyMuPD
 
 WORKER_MEMORY_LIMIT = 1024 * 1024 * 1024  # 1 GiB
 WORKER_CALL_TIMEOUT = 60.0
+WORKER_HANDSHAKE_TIMEOUT = 20.0
 MAX_META_BYTES = 16 * 1024 * 1024
 MAX_FRAME_BLOBS = 1024
 MAX_FRAME_TOTAL_BYTES = 220 * 1024 * 1024
@@ -67,6 +69,39 @@ _TRUSTEE_IS_SID = 0
 _TRUSTEE_IS_UNKNOWN = 5
 _FILE_GENERIC_READ_EXEC = 0x001200A9
 _SECURITY_DESCRIPTOR_REVISION = 1
+_ACL_SIZE_INFORMATION_CLASS = 2
+_ACCESS_ALLOWED_ACE_TYPE = 0
+_ACCESS_DENIED_ACE_TYPE = 1
+_FILE_READ_DATA = 0x00000001
+_FILE_EXECUTE = 0x00000020
+_GENERIC_READ = 0x80000000
+_GENERIC_EXECUTE = 0x20000000
+_GENERIC_ALL = 0x10000000
+_ALL_APP_PACKAGES_SID = "S-1-15-2-1"
+
+
+class ACL_SIZE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("AceCount", wintypes.DWORD),
+        ("AclBytesInUse", wintypes.DWORD),
+        ("AclBytesFree", wintypes.DWORD),
+    ]
+
+
+class ACE_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_ubyte),
+        ("AceFlags", ctypes.c_ubyte),
+        ("AceSize", wintypes.WORD),
+    ]
+
+
+class ACCESS_ACE(ctypes.Structure):
+    _fields_ = [
+        ("Header", ACE_HEADER),
+        ("Mask", wintypes.DWORD),
+        ("SidStart", wintypes.DWORD),
+    ]
 
 
 class SandboxError(RuntimeError):
@@ -265,6 +300,30 @@ def _win32():
         ctypes.c_void_p,
     ]
     advapi32.SetFileSecurityW.restype = wintypes.BOOL
+
+    advapi32.ConvertStringSidToSidW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+
+    advapi32.GetAclInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    advapi32.GetAclInformation.restype = wintypes.BOOL
+
+    advapi32.GetAce.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetAce.restype = wintypes.BOOL
+
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.EqualSid.restype = wintypes.BOOL
 
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
@@ -490,12 +549,46 @@ def _set_single_dir_sid_rx(path: Path, psid: ctypes.c_void_p, *, grant: bool) ->
             kernel32.LocalFree(p_sd)
 
 
+def _extra_site_packages() -> list[Path]:
+    """Return existing user-site (`pip --user`) and venv `site-packages` directories holding fitz/pymupdf."""
+    candidates: list[Path] = []
+    try:
+        user_sp = site.getusersitepackages()
+        if isinstance(user_sp, str) and user_sp:
+            candidates.append(Path(user_sp))
+    except Exception:
+        pass
+    if sys.prefix and sys.base_prefix and Path(sys.prefix).resolve() != Path(sys.base_prefix).resolve():
+        candidates.append(Path(sys.prefix) / "Lib" / "site-packages")
+
+    seen: set[Path] = set()
+    active: list[Path] = []
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        res = cand.resolve()
+        if res in seen:
+            continue
+        if any((res / pkg).is_dir() for pkg in _ALLOWED_SITE_PKGS):
+            seen.add(res)
+            active.append(res)
+    return active
+
+
 def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
     """Return `(non_inheriting_dirs, icacls_targets)` strictly needed in Read&Execute mode."""
     single_dirs: list[Path] = []
     targets: list[tuple[str, str]] = []
+    seen_single: set[Path] = set()
+
+    def _add_single(d: Path) -> None:
+        r = d.resolve(strict=False)
+        if r not in seen_single and d.is_dir():
+            seen_single.add(r)
+            single_dirs.append(d)
+
     for py_root in _python_roots():
-        single_dirs.append(py_root)
+        _add_single(py_root)
         py_exe = py_root / "python.exe"
         if py_exe.is_file():
             targets.append((str(py_exe), "(RX)"))
@@ -506,7 +599,7 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
             targets.append((str(dlls_dir), "(OI)(CI)(RX)"))
         lib_dir = py_root / "Lib"
         if lib_dir.is_dir():
-            single_dirs.append(lib_dir)
+            _add_single(lib_dir)
             if any(lib_dir.glob("*.py")):
                 targets.append((str(lib_dir / "*.py"), "(RX)"))
             for sub in lib_dir.iterdir():
@@ -514,14 +607,22 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
                     targets.append((str(sub), "(OI)(CI)(RX)"))
             sp_dir = lib_dir / "site-packages"
             if sp_dir.is_dir():
-                single_dirs.append(sp_dir)
+                _add_single(sp_dir)
                 for pkg in _ALLOWED_SITE_PKGS:
                     pkg_dir = sp_dir / pkg
                     if pkg_dir.is_dir():
                         targets.append((str(pkg_dir), "(OI)(CI)(RX)"))
 
+    # Support pip --user (%APPDATA%\Python\Python3XX\site-packages) and venv site-packages
+    for extra_sp in _extra_site_packages():
+        _add_single(extra_sp)
+        for pkg in _ALLOWED_SITE_PKGS:
+            pkg_dir = extra_sp / pkg
+            if pkg_dir.is_dir():
+                targets.append((str(pkg_dir), "(OI)(CI)(RX)"))
+
     # Non-inheriting RX on base_dir lets Python open explicit allowlisted .py files inside base_dir
-    single_dirs.append(base_dir)
+    _add_single(base_dir)
     for rel in _WORKER_READONLY_FILES:
         fp = base_dir / rel
         if fp.is_file():
@@ -529,17 +630,79 @@ def _acl_targets(base_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
     return single_dirs, targets
 
 
+def _mask_has_rx(mask: int) -> bool:
+    has_read = bool(mask & (_FILE_READ_DATA | _GENERIC_READ | _GENERIC_ALL))
+    has_exec = bool(mask & (_FILE_EXECUTE | _GENERIC_EXECUTE | _GENERIC_ALL))
+    return has_read and has_exec
+
+
 def _path_has_appcontainer_rx(path: Path, sid_str: str) -> bool:
-    """Return True if `path` already grants read/execute to `sid_str` or ALL APPLICATION PACKAGES."""
+    """Locale-independent Win32 DACL check for RX access by `sid_str` or ALL APPLICATION PACKAGES (S-1-15-2-1)."""
     if not path.exists():
         return False
-    proc = _run_icacls([str(path)])
-    if proc.returncode != 0:
+    _, advapi32, kernel32 = _win32()
+
+    p_dacl = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    err = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        _SE_FILE_OBJECT,
+        _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        ctypes.byref(p_dacl),
+        None,
+        ctypes.byref(p_sd),
+    )
+    if err != 0 or not p_dacl.value:
+        if p_sd.value:
+            kernel32.LocalFree(p_sd)
         return False
-    out_low = (proc.stdout or "").lower()
-    if sid_str.lower() in out_low:
-        return True
-    return "s-1-15-2-1:" in out_low or "all application packages:" in out_low
+
+    target_sids: list[ctypes.c_void_p] = []
+    try:
+        for s in (sid_str, _ALL_APP_PACKAGES_SID):
+            p_sid = ctypes.c_void_p()
+            if advapi32.ConvertStringSidToSidW(s, ctypes.byref(p_sid)) and p_sid.value:
+                target_sids.append(p_sid)
+        if not target_sids:
+            return False
+
+        acl_info = ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            p_dacl,
+            ctypes.byref(acl_info),
+            ctypes.sizeof(acl_info),
+            _ACL_SIZE_INFORMATION_CLASS,
+        ):
+            return False
+
+        allowed_rx = False
+        sid_offset = ACCESS_ACE.SidStart.offset
+        for idx in range(int(acl_info.AceCount)):
+            p_ace = ctypes.c_void_p()
+            if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or not p_ace.value:
+                continue
+            ace = ctypes.cast(p_ace, ctypes.POINTER(ACCESS_ACE)).contents
+            ace_type = int(ace.Header.AceType)
+            if ace_type not in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
+                continue
+            ace_sid = ctypes.c_void_p(p_ace.value + sid_offset)
+            if not any(advapi32.EqualSid(ace_sid, tsid) for tsid in target_sids):
+                continue
+            mask = int(ace.Mask)
+            if ace_type == _ACCESS_DENIED_ACE_TYPE and (
+                mask & (_FILE_READ_DATA | _FILE_EXECUTE | _GENERIC_READ | _GENERIC_EXECUTE | _GENERIC_ALL)
+            ):
+                return False
+            if ace_type == _ACCESS_ALLOWED_ACE_TYPE and _mask_has_rx(mask):
+                allowed_rx = True
+        return allowed_rx
+    finally:
+        for tsid in target_sids:
+            kernel32.LocalFree(tsid)
+        if p_sd.value:
+            kernel32.LocalFree(p_sd)
 
 
 def _is_under_python_roots(path: Path, py_roots: list[Path]) -> bool:
@@ -567,6 +730,8 @@ def ensure_appcontainer_ready(base_dir: Path, force_acl: bool = False) -> str:
                 check_paths.append(py_root / "python.exe")
                 check_paths.append(py_root / "Lib" / "site-packages" / "fitz")
                 check_paths.append(py_root / "Lib" / "json")
+            for extra_sp in _extra_site_packages():
+                check_paths.append(extra_sp / "fitz")
             needs_grant = not all(_path_has_appcontainer_rx(p, sid_str) for p in check_paths if p.exists())
 
         if needs_grant:
@@ -599,6 +764,7 @@ def remove_appcontainer_sandbox(base_dir: Path) -> bool:
     """Remove additive AppContainer ACLs and delete the AppContainer profile cleanly."""
     userenv, advapi32, _ = _win32()
     base = Path(base_dir).resolve()
+    py_roots = _python_roots()
     psid = ctypes.c_void_p()
     hr = userenv.DeriveAppContainerSidFromAppContainerName(APPCONTAINER_NAME, ctypes.byref(psid))
     if hr >= 0 and psid.value:
@@ -608,7 +774,12 @@ def remove_appcontainer_sandbox(base_dir: Path) -> bool:
             for target_spec, _ in reversed(icacls_targets):
                 _run_icacls([target_spec, "/remove:g", f"*{sid_str}", "/Q"])
             for dir_path in reversed(single_dirs):
-                _set_single_dir_sid_rx(dir_path, psid, grant=False)
+                try:
+                    _set_single_dir_sid_rx(dir_path, psid, grant=False)
+                except SandboxError:
+                    if _is_under_python_roots(dir_path, py_roots):
+                        continue
+                    raise
         finally:
             advapi32.FreeSid(psid)
     hr_del = userenv.DeleteAppContainerProfile(APPCONTAINER_NAME)
@@ -1008,8 +1179,11 @@ class SandboxedPdfBridge:
         worker_script = self.base_dir / "sandbox_worker.py"
         if not worker_script.is_file():
             raise SandboxError("Script sandbox_worker.py introuvable.")
+        argv = [str(py_exe), "-S", "-B", "-I", str(worker_script)]
+        for extra_sp in _extra_site_packages():
+            argv.extend(["--extra-site", str(extra_sp)])
         proc = spawn_in_appcontainer(
-            [str(py_exe), "-S", "-B", "-I", str(worker_script)],
+            argv,
             cwd=self.base_dir,
             base_dir=self.base_dir,
         )
@@ -1029,10 +1203,12 @@ class SandboxedPdfBridge:
 
         hs_thread = threading.Thread(target=_handshake, daemon=True)
         hs_thread.start()
-        if not hs_done.wait(timeout=20.0):
+        if not hs_done.wait(timeout=WORKER_HANDSHAKE_TIMEOUT):
             proc.close()
             hs_thread.join(timeout=0.5)
-            raise SandboxError("Délai dépassé lors du handshake sandbox PDF (20 s).")
+            raise SandboxError(
+                f"Délai dépassé lors du handshake sandbox PDF ({int(WORKER_HANDSHAKE_TIMEOUT)} s)."
+            )
         if hs_err:
             stderr_hint = " | ".join(proc.stderr_tail) if proc.stderr_tail else ""
             proc.close()

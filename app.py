@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 from pathlib import Path
@@ -47,8 +48,33 @@ _CONTENT_TYPES = {
 _PAGE_RENDER_RE = re.compile(r"^/api/doc/page/(\d+)/render$")
 _CHUNK_HEX_RE = re.compile(rb"^[0-9a-fA-F]{1,12}$")
 _MAX_OCR_PAGES = 200
+_MAX_OCR_PNG_BYTES = 25 * 1024 * 1024
+_MAX_OCR_PNG_DIM = 16000
+_MAX_OCR_PNG_PIXELS = 40_000_000
 _SPLIT_ALLOWED_EXTS = frozenset({".pdf"})
 _IMAGE_ALLOWED_EXTS = frozenset({".png", ".jpg"})
+_RESERVED_DOS_NAMES = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM\u00b9", "COM\u00b2", "COM\u00b3",
+        "LPT\u00b9", "LPT\u00b2", "LPT\u00b3",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _validate_ocr_png_bytes(png_bytes: bytes) -> None:
+    """Validate strict PNG signature and IHDR dimensions before host-side WinRT WIC decoding."""
+    if not isinstance(png_bytes, (bytes, bytearray)) or len(png_bytes) < 24:
+        raise _ApiError(502, "Flux PNG OCR invalide reçu depuis la sandbox.")
+    if len(png_bytes) > _MAX_OCR_PNG_BYTES:
+        raise _ApiError(502, "Image OCR hors plafond reçue depuis la sandbox.")
+    if png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or png_bytes[12:16] != b"IHDR":
+        raise _ApiError(502, "Format image non-PNG refusé pour l'OCR hôte.")
+    w, h = struct.unpack(">II", png_bytes[16:24])
+    if w <= 0 or h <= 0 or w > _MAX_OCR_PNG_DIM or h > _MAX_OCR_PNG_DIM or (w * h) > _MAX_OCR_PNG_PIXELS:
+        raise _ApiError(502, "Dimensions PNG OCR hors limites.")
 
 
 def _sanitize_worker_output_filename(
@@ -137,6 +163,7 @@ def _pack_zip(files: list[tuple[str, bytes]]) -> bytes:
                 or ":" in name
                 or ".." in name
                 or name.startswith(".")
+                or name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED_DOS_NAMES
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
             ):
                 raise ValueError("Nom d'entrée ZIP non autorisé.")
@@ -188,29 +215,61 @@ def _run_parent_ocr_if_needed(
     precomputed: dict[str, Any] = {}
     import subprocess
 
+    processed_total = 0
     for start in range(0, len(target_indices), 32):
         batch = target_indices[start : start + 32]
+        batch_set = set(batch)
         meta, png_blobs = server.sandbox_call(
             "ocr_collect_pages",
             {"mode": mode, "dpi": 200, "page_indices": batch},
             [pdf_bytes],
         )
         pages_meta = meta.get("pages") or []
+        if (
+            not isinstance(pages_meta, list)
+            or len(pages_meta) != len(png_blobs)
+            or len(pages_meta) > len(batch)
+        ):
+            raise _ApiError(502, "Réponse OCR sandbox hors bornes du lot demandé.")
         for p_meta, png_bytes in zip(pages_meta, png_blobs):
+            if not isinstance(p_meta, dict) or "page" not in p_meta:
+                raise _ApiError(502, "Métadonnées de page OCR invalides.")
+            try:
+                p_num = int(p_meta["page"])
+                raw_rect = p_meta["rect"]
+                if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+                    raise ValueError("rect")
+                rect_tuple = (
+                    float(raw_rect[0]),
+                    float(raw_rect[1]),
+                    float(raw_rect[2]),
+                    float(raw_rect[3]),
+                )
+                pix_w = int(p_meta["pix_width"])
+                pix_h = int(p_meta["pix_height"])
+                if pix_w <= 0 or pix_h <= 0:
+                    raise ValueError("dims")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _ApiError(502, "Métadonnées de page OCR invalides.") from exc
+            if p_num not in batch_set or str(p_num) in precomputed:
+                raise _ApiError(502, "Page OCR inattendue ou dupliquée reçue depuis la sandbox.")
+            processed_total += 1
+            if processed_total > _MAX_OCR_PAGES:
+                raise _ApiError(413, f"OCR local plafonné à {_MAX_OCR_PAGES} pages par opération.")
+            _validate_ocr_png_bytes(png_bytes)
             try:
                 raw_ocr = ocr_mod.ocr_png_bytes(png_bytes, lang=clean_lang)
             except subprocess.TimeoutExpired as exc:
                 raise _ApiError(504, "Délai dépassé pour l'OCR local Windows.") from exc
             except (RuntimeError, OSError, json.JSONDecodeError) as exc:
                 raise _ApiError(503, f"Erreur OCR local Windows : {exc}") from exc
-            rect_tuple = tuple(float(v) for v in p_meta["rect"])
             mapped = ocr_mod.map_ocr_pixels_to_page_rect(
                 raw_ocr,
-                (rect_tuple[0], rect_tuple[1], rect_tuple[2], rect_tuple[3]),
-                int(p_meta["pix_width"]),
-                int(p_meta["pix_height"]),
+                rect_tuple,
+                pix_w,
+                pix_h,
             )
-            precomputed[str(int(p_meta["page"]))] = mapped
+            precomputed[str(p_num)] = mapped
     return precomputed
 
 
@@ -635,7 +694,7 @@ class _PdfDreamerHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "app": "PDF Dreamer",
-                    "version": "1.0.0",
+                    "version": "0.1.0",
                     "sandbox": "AppContainer",
                     "libreoffice_available": _detect_libreoffice_fast(),
                 },
@@ -1069,6 +1128,8 @@ class _PdfDreamerHandler(BaseHTTPRequestHandler):
             mode = str(req.get("mode") or "every_page")
             ranges_spec = str(req.get("ranges_spec") or "")
             output_mode = str(req.get("output_mode") or "default_folder")
+            if output_mode not in {"default_folder", "zip_download"}:
+                raise _ApiError(400, "Mode de sortie invalide.")
             pdf_bytes, filename, _ = _snapshot_loaded_pdf(state)
             stem = sanitize_filename(filename)
             try:

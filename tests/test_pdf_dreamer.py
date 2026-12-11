@@ -16,6 +16,7 @@ import unittest
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import fitz
@@ -461,6 +462,8 @@ class TestSecurityAndAPI(unittest.TestCase):
     def test_filename_sanitization_and_anti_overwrite(self) -> None:
         self.assertEqual(sanitize_filename(r"..\..\evil<>:file.pdf"), "evil___file")
         self.assertEqual(sanitize_filename("CON.pdf"), "CON_doc")
+        self.assertEqual(sanitize_filename("CON.a.pdf"), "CON_doc.a")
+        self.assertEqual(sanitize_filename("NUL .txt.pdf"), "NUL_doc.txt")
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -689,6 +692,7 @@ class TestSecurityAndAPI(unittest.TestCase):
             enc_pdf_bytes = encrypt_pdf(plain_node, user_password="NodeUnlock42!")
             node_script = """
 const fs = require('fs');
+const http = require('http');
 const vm = require('vm');
 const assert = require('assert');
 
@@ -760,12 +764,79 @@ const docObj = {
 };
 
 let sessionCookie = '';
-const origFetch = globalThis.fetch;
+async function httpFetch(fullUrl, opts = {}) {
+  const u = new URL(fullUrl);
+  const method = (opts.method || 'GET').toUpperCase();
+  const hdrs = {};
+  for (const [k, v] of Object.entries(opts.headers || {})) {
+    hdrs[k] = v;
+  }
+  hdrs['Connection'] = 'close';
+  if (sessionCookie) hdrs['Cookie'] = sessionCookie;
+
+  let bodyBuf = null;
+  if (opts.body !== undefined && opts.body !== null) {
+    if (typeof opts.body === 'string') {
+      bodyBuf = Buffer.from(opts.body, 'utf8');
+    } else if (Buffer.isBuffer(opts.body)) {
+      bodyBuf = opts.body;
+    } else if (opts.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(opts.body);
+    } else if (ArrayBuffer.isView(opts.body)) {
+      bodyBuf = Buffer.from(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength);
+    } else {
+      const tmpResp = new Response(opts.body);
+      const ct = tmpResp.headers.get('content-type');
+      const hasCt = Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type');
+      if (ct && !hasCt) hdrs['Content-Type'] = ct;
+      bodyBuf = Buffer.from(await tmpResp.arrayBuffer());
+    }
+    hdrs['Content-Length'] = String(bodyBuf.length);
+  }
+
+  return await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: Number(u.port) || 80,
+        path: u.pathname + u.search,
+        method,
+        headers: hdrs,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          const status = res.statusCode || 0;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: {
+              get: (k) => {
+                const val = res.headers[String(k).toLowerCase()];
+                if (val === undefined) return null;
+                return Array.isArray(val) ? val.join(', ') : String(val);
+              },
+            },
+            arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+            text: async () => buf.toString('utf8'),
+            json: async () => JSON.parse(buf.toString('utf8')),
+            blob: async () => new Blob([buf], { type: res.headers['content-type'] || 'application/octet-stream' }),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (bodyBuf && bodyBuf.length > 0) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 async function wrappedFetch(url, opts = {}) {
   const fullUrl = url.startsWith('http') ? url : `${baseUrl}${url}`;
-  const hdrs = Object.assign({ Connection: 'close' }, opts.headers || {});
-  if (sessionCookie) hdrs['Cookie'] = sessionCookie;
-  return origFetch(fullUrl, { ...opts, headers: hdrs });
+  return httpFetch(fullUrl, opts);
 }
 
 const winListeners = {};
@@ -796,9 +867,7 @@ async function waitFor(pred, label, timeoutMs = 4000) {
 }
 
 (async () => {
-  const loginResp = await origFetch(`${baseUrl}/?token=${encodeURIComponent(token)}`, {
-    headers: { Connection: 'close' },
-  });
+  const loginResp = await httpFetch(`${baseUrl}/?token=${encodeURIComponent(token)}`);
   assert.strictEqual(loginResp.status, 200);
   const sc = loginResp.headers.get('set-cookie') || '';
   const m = sc.match(/pdfd_session=[^;]+/);
@@ -1391,17 +1460,82 @@ class TestAnnotationsCompressionSecurityConvert(unittest.TestCase):
                 self._stop_server(srv, th, patches)
 
     def test_sandbox_ipc_filename_traversal_and_zip_slip_blocked(self) -> None:
-        # 1. Direct anti-Zip-Slip check on _pack_zip
-        for bad_name in ("../escape.pdf", "..\\escape.pdf", "sub/file.pdf", "C:\\temp\\x.pdf", "ads:x.pdf", ".hidden"):
+        # 1. Direct anti-Zip-Slip & Windows reserved DOS device check on _pack_zip
+        for bad_name in (
+            "../escape.pdf",
+            "..\\escape.pdf",
+            "sub/file.pdf",
+            "C:\\temp\\x.pdf",
+            "ads:x.pdf",
+            ".hidden",
+            "CON.pdf",
+            "CON.a.pdf",
+            "NUL .txt.pdf",
+        ):
             with self.assertRaises(ValueError):
                 app_mod._pack_zip([(bad_name, b"DATA")])
 
-        # 2. Compromised sandbox worker returning hostile traversal/absolute filenames
+        # Direct test of _sanitize_worker_output_filename else-branch (bad ext, case collision, reserved DOS)
+        used_names: set[str] = set()
+        san_1 = app_mod._sanitize_worker_output_filename(
+            "evil.exe",
+            allowed_exts=frozenset({".pdf"}),
+            fallback_prefix="doc_part",
+            index=1,
+            default_ext=".pdf",
+            used_lower=used_names,
+        )
+        self.assertEqual(san_1, "evil.pdf")
+        san_2 = app_mod._sanitize_worker_output_filename(
+            "dup.pdf",
+            allowed_exts=frozenset({".pdf"}),
+            fallback_prefix="doc_part",
+            index=2,
+            default_ext=".pdf",
+            used_lower=used_names,
+        )
+        san_3 = app_mod._sanitize_worker_output_filename(
+            "DUP.pdf",
+            allowed_exts=frozenset({".pdf"}),
+            fallback_prefix="doc_part",
+            index=3,
+            default_ext=".pdf",
+            used_lower=used_names,
+        )
+        self.assertEqual(san_2, "dup.pdf")
+        self.assertEqual(san_3, "DUP_2.pdf")
+        san_4 = app_mod._sanitize_worker_output_filename(
+            "CON.a.pdf",
+            allowed_exts=frozenset({".pdf"}),
+            fallback_prefix="doc_part",
+            index=4,
+            default_ext=".pdf",
+            used_lower=used_names,
+        )
+        self.assertEqual(san_4, "CON_doc.a.pdf")
+        self.assertTrue(len(app_mod._pack_zip([(san_4, b"OK")])) > 0)
+
+        # Direct test of _resolve_confined_child
+        with tempfile.TemporaryDirectory() as conf_tmp:
+            base_sub = Path(conf_tmp) / "sub"
+            base_sub.mkdir()
+            ok_child = app_mod._resolve_confined_child(base_sub, "safe_1.pdf")
+            self.assertEqual(ok_child.parent, base_sub.resolve())
+            for bad_child in ("", "../escape.pdf", "a/b.pdf", "a\\b.pdf", "x:y.pdf", "bad\x01.pdf"):
+                with self.assertRaises(app_mod._ApiError):
+                    app_mod._resolve_confined_child(base_sub, bad_child)
+
+        # 2. Compromised sandbox worker returning hostile traversal/absolute/reserved filenames
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             escape_probe = Path(tmp) / "escaped_by_worker.pdf"
             srv, th, client, patches = self._start_authed_client(out_dir)
             try:
+                # Verify /api/ping version matches SECURITY.md (0.1.0)
+                r_ping = client.get("/api/ping")
+                self.assertEqual(r_ping.status_code, 200)
+                self.assertEqual(r_ping.json().get("version"), "0.1.0")
+
                 doc = fitz.open()
                 pg = doc.new_page()
                 pg.insert_text((50, 50), "Page 1")
@@ -1415,31 +1549,39 @@ class TestAnnotationsCompressionSecurityConvert(unittest.TestCase):
                 self.assertEqual(r_open.status_code, 200)
                 self.assertNotIn("default_output_dir", r_open.json())
 
+                # Invalid output_mode rejected cleanly with HTTP 400
+                r_bad_mode = client.post(
+                    "/api/pages/split",
+                    json={"mode": "every_page", "output_mode": "invalid_mode"},
+                )
+                self.assertEqual(r_bad_mode.status_code, 400)
+
                 real_sandbox_call = srv.sandbox_call
 
                 def hostile_sandbox_call(op: str, params: Any = None, blobs: Any = None, timeout: float = 60.0):
                     if op == "split_pdf":
                         return (
-                            {"filenames": [str(escape_probe), "../../evil.exe", "sub/a:b.pdf"]},
-                            [b"%PDF-1.4\n1", b"%PDF-1.4\n2", b"%PDF-1.4\n3"],
+                            {"filenames": [str(escape_probe), "../../evil.exe", "CON.a.pdf", "DUP.pdf", "dup.pdf"]},
+                            [b"%PDF-1.4\n1", b"%PDF-1.4\n2", b"%PDF-1.4\n3", b"%PDF-1.4\n4", b"%PDF-1.4\n5"],
                         )
                     if op == "pdf_to_images":
                         return (
-                            {"filenames": ["../../escape.png", "C:\\Windows\\Temp\\pwn.jpg"]},
-                            [b"\x89PNG\r\n\x1a\n1", b"\xff\xd8\xff2"],
+                            {"filenames": ["../../escape.png", "C:\\Windows\\Temp\\pwn.jpg", "CON.a.png"]},
+                            [b"\x89PNG\r\n\x1a\n1", b"\xff\xd8\xff2", b"\x89PNG\r\n\x1a\n3"],
                         )
                     return real_sandbox_call(op, params=params, blobs=blobs, timeout=timeout)
 
                 with mock.patch.object(srv, "sandbox_call", side_effect=hostile_sandbox_call):
                     r_split = client.post(
                         "/api/pages/split",
-                        json={"mode": "each_page", "output_mode": "default_folder"},
+                        json={"mode": "every_page", "output_mode": "default_folder"},
                     )
                     self.assertEqual(r_split.status_code, 200)
                     split_data = r_split.json()
                     split_folder = Path(split_data["folder"]).resolve()
                     self.assertFalse(escape_probe.exists())
-                    self.assertEqual(split_data["count"], 3)
+                    self.assertEqual(split_data["count"], 5)
+                    self.assertIn("CON_doc.a.pdf", split_data["files"])
                     for fn in split_data["files"]:
                         self.assertTrue(fn.endswith(".pdf"))
                         self.assertNotIn("/", fn)
@@ -1450,10 +1592,11 @@ class TestAnnotationsCompressionSecurityConvert(unittest.TestCase):
 
                     r_zip = client.post(
                         "/api/pages/split",
-                        json={"mode": "each_page", "output_mode": "zip_download"},
+                        json={"mode": "every_page", "output_mode": "zip_download"},
                     )
                     self.assertEqual(r_zip.status_code, 200)
                     with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+                        self.assertEqual(len(zf.namelist()), 5)
                         for zname in zf.namelist():
                             self.assertTrue(zname.endswith(".pdf"))
                             self.assertNotIn("/", zname)
@@ -1467,11 +1610,24 @@ class TestAnnotationsCompressionSecurityConvert(unittest.TestCase):
                     self.assertEqual(r_img.status_code, 200)
                     img_data = r_img.json()
                     img_folder = Path(img_data["folder"]).resolve()
-                    self.assertEqual(img_data["count"], 2)
+                    self.assertEqual(img_data["count"], 3)
                     for fn in img_data["files"]:
                         self.assertTrue(fn.endswith(".png"))
                         self.assertEqual((img_folder / fn).resolve().parent, img_folder)
                         self.assertTrue((img_folder / fn).is_file())
+
+                    r_img_zip = client.post(
+                        "/api/convert/pdf-to-images",
+                        json={"fmt": "png", "dpi": 150, "output_mode": "zip_download"},
+                    )
+                    self.assertEqual(r_img_zip.status_code, 200)
+                    with zipfile.ZipFile(io.BytesIO(r_img_zip.content), "r") as zf:
+                        self.assertEqual(len(zf.namelist()), 3)
+                        for zname in zf.namelist():
+                            self.assertTrue(zname.endswith(".png"))
+                            self.assertNotIn("/", zname)
+                            self.assertNotIn("\\", zname)
+                            self.assertNotIn("..", zname)
 
                 # 3. Unexpected exception returns generic HTTP 500 without leaking host paths
                 with mock.patch.object(srv, "get_doc_info", side_effect=RuntimeError("C:\\secret\\host_path_boom")):
@@ -1921,6 +2077,171 @@ print("PARENT_ISOLATION_OK")
                 self.assertNotEqual(uc, "PDFDreamer.Document")
         except FileNotFoundError:
             pass
+
+    def test_hostile_ocr_ipc_and_sandbox_portability_guards(self) -> None:
+        import struct as _struct
+        import sandbox_win
+
+        # 1. Host-side OCR PNG IHDR and batch-confinement checks (defends WinRT WIC against hostile worker)
+        ihdr_ok = _struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+        valid_png = b"\x89PNG\r\n\x1a\n" + _struct.pack(">I", 13) + b"IHDR" + ihdr_ok + b"\x00\x00\x00\x00"
+        app_mod._validate_ocr_png_bytes(valid_png)
+
+        ihdr_bomb = _struct.pack(">IIBBBBB", 30000, 30000, 8, 2, 0, 0, 0)
+        bomb_png = b"\x89PNG\r\n\x1a\n" + _struct.pack(">I", 13) + b"IHDR" + ihdr_bomb + b"\x00\x00\x00\x00"
+        for bad_blob in (b"", b"II*\x00" + b"\x00" * 32, b"\xff\xd8\xff\xe0" + b"\x00" * 32, bomb_png):
+            with self.assertRaises(app_mod._ApiError) as cm:
+                app_mod._validate_ocr_png_bytes(bad_blob)
+            self.assertEqual(cm.exception.status, 502)
+
+        class _FakeSrv:
+            def __init__(self, handler):
+                self._handler = handler
+
+            def sandbox_call(self, op, params=None, blobs=None, timeout=60.0):
+                return self._handler(op, params or {}, blobs or [])
+
+        # > 200 OCR pages cap -> HTTP 413
+        srv_201 = _FakeSrv(lambda op, p, b: ({"page_count": 201}, []) if op == "inspect_pdf" else ({}, []))
+        with self.assertRaises(app_mod._ApiError) as cm_413:
+            app_mod._run_parent_ocr_if_needed(srv_201, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR")
+        self.assertEqual(cm_413.exception.status, 413)
+
+        # Hostile worker returning more items than batch -> HTTP 502
+        srv_over = _FakeSrv(
+            lambda op, p, b: (
+                {"pages": [{"page": 0, "rect": [0, 0, 10, 10], "pix_width": 64, "pix_height": 64}] * 2},
+                [valid_png, valid_png],
+            )
+        )
+        with self.assertRaises(app_mod._ApiError) as cm_over:
+            app_mod._run_parent_ocr_if_needed(
+                srv_over, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR", page_indices=[0]
+            )
+        self.assertEqual(cm_over.exception.status, 502)
+
+        # Hostile worker returning unexpected page index outside batch -> HTTP 502
+        srv_unexp = _FakeSrv(
+            lambda op, p, b: (
+                {"pages": [{"page": 99, "rect": [0, 0, 10, 10], "pix_width": 64, "pix_height": 64}]},
+                [valid_png],
+            )
+        )
+        with self.assertRaises(app_mod._ApiError) as cm_unexp:
+            app_mod._run_parent_ocr_if_needed(
+                srv_unexp, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR", page_indices=[0]
+            )
+        self.assertEqual(cm_unexp.exception.status, 502)
+
+        # Hostile worker returning non-PNG TIFF bytes -> HTTP 502 before ocr_png_bytes is called
+        srv_tiff = _FakeSrv(
+            lambda op, p, b: (
+                {"pages": [{"page": 0, "rect": [0, 0, 10, 10], "pix_width": 64, "pix_height": 64}]},
+                [b"II*\x00" + b"\x00" * 32],
+            )
+        )
+        with self.assertRaises(app_mod._ApiError) as cm_tiff:
+            app_mod._run_parent_ocr_if_needed(
+                srv_tiff, b"%PDF", mode="text", use_ocr=True, ocr_lang="fr-FR", page_indices=[0]
+            )
+        self.assertEqual(cm_tiff.exception.status, 502)
+
+        # 2. SandboxedPdfBridge handshake timeout terminates hung worker cleanly
+        class _HangingProc:
+            def __init__(self) -> None:
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO()
+                self.stderr_tail: list[str] = []
+                self.closed = False
+
+            def is_alive(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        hang_proc = _HangingProc()
+        unblock = threading.Event()
+
+        def _slow_read_frame(_stream):
+            unblock.wait(timeout=2.0)
+            raise EOFError("closed")
+
+        bridge = sandbox_win.SandboxedPdfBridge(ROOT)
+        try:
+            with mock.patch.object(sandbox_win, "WORKER_HANDSHAKE_TIMEOUT", 0.15), mock.patch.object(
+                sandbox_win, "spawn_in_appcontainer", return_value=hang_proc
+            ), mock.patch.object(sandbox_win, "read_frame", side_effect=_slow_read_frame):
+                with self.assertRaises(sandbox_win.SandboxError) as cm_hs:
+                    bridge._start_worker_locked()
+            self.assertIn("handshake", str(cm_hs.exception).lower())
+            self.assertTrue(hang_proc.closed)
+        finally:
+            unblock.set()
+            bridge.close()
+
+        # 3. Locale-independent Win32 binary DACL check + non-admin Python install + pip --user / venv support
+        self.assertTrue(sandbox_win._system32_exe("icacls.exe").lower().endswith("icacls.exe"))
+        psid, sid_str, _ = sandbox_win._get_or_create_appcontainer_sid(create_if_missing=True)
+        try:
+            _, advapi32, _ = sandbox_win._win32()
+            # Ensure binary DACL check passes on current python.exe once sandbox is ready
+            sandbox_win.ensure_appcontainer_ready(ROOT)
+            self.assertTrue(sandbox_win._path_has_appcontainer_rx(sandbox_win._resolve_worker_python(), sid_str))
+        finally:
+            advapi32.FreeSid(psid)
+
+        # Non-admin system Python install: _set_single_dir_sid_rx fails on py_root -> falls back cleanly if RX exists
+        py_root = sandbox_win._python_roots()[0]
+
+        def _deny_py_root_noop_base(path: Path, p_sid, *, grant: bool) -> None:
+            if sandbox_win._is_under_python_roots(path, [py_root]):
+                raise sandbox_win.SandboxError("Access denied (5)")
+
+        def _selective_icacls(args: list[str]):
+            target = Path(args[0])
+            chk = target.parent if "*" in args[0] else target
+            if sandbox_win._is_under_python_roots(chk, [py_root]):
+                return subprocess.CompletedProcess(["icacls"], 5, "", "Access is denied")
+            return subprocess.CompletedProcess(["icacls"], 0, "", "")
+
+        with mock.patch.object(
+            sandbox_win, "_set_single_dir_sid_rx", side_effect=_deny_py_root_noop_base
+        ), mock.patch.object(
+            sandbox_win, "_path_has_appcontainer_rx", return_value=True
+        ), mock.patch.object(
+            sandbox_win, "_run_icacls", side_effect=_selective_icacls
+        ):
+            got_sid = sandbox_win.ensure_appcontainer_ready(ROOT, force_acl=True)
+            self.assertTrue(got_sid.startswith("S-1-15-2-"))
+
+        # Non-admin remove_appcontainer_sandbox ignores Access Denied on py_root and still deletes profile
+        real_userenv, real_adv, real_k32 = sandbox_win._win32()
+        fake_userenv = mock.MagicMock()
+        fake_userenv.DeriveAppContainerSidFromAppContainerName.side_effect = (
+            real_userenv.DeriveAppContainerSidFromAppContainerName
+        )
+        fake_userenv.DeleteAppContainerProfile.return_value = 0
+        with mock.patch.object(
+            sandbox_win, "_win32", return_value=(fake_userenv, real_adv, real_k32)
+        ), mock.patch.object(
+            sandbox_win, "_set_single_dir_sid_rx", side_effect=_deny_py_root_noop_base
+        ), mock.patch.object(
+            sandbox_win, "_run_icacls", return_value=subprocess.CompletedProcess(["icacls"], 0, "", "")
+        ):
+            self.assertTrue(sandbox_win.remove_appcontainer_sandbox(ROOT))
+            fake_userenv.DeleteAppContainerProfile.assert_called_once_with(sandbox_win.APPCONTAINER_NAME)
+
+        # _extra_site_packages detects pip --user site-packages containing fitz/
+        with tempfile.TemporaryDirectory() as sp_tmp:
+            fake_user_sp = Path(sp_tmp) / "user-site"
+            (fake_user_sp / "fitz").mkdir(parents=True)
+            with mock.patch("sandbox_win.site.getusersitepackages", return_value=str(fake_user_sp)):
+                extras = sandbox_win._extra_site_packages()
+                self.assertIn(fake_user_sp.resolve(), extras)
+                single_dirs, icacls_targets = sandbox_win._acl_targets(ROOT)
+                self.assertIn(fake_user_sp.resolve(), [d.resolve() for d in single_dirs])
+                self.assertTrue(any(str(fake_user_sp.resolve() / "fitz") == t[0] for t in icacls_targets))
 
 
 if __name__ == "__main__":

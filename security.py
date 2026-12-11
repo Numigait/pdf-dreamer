@@ -56,12 +56,19 @@ def sanitize_filename(name: str, default: str = "document") -> str:
     stem = stem.replace("..", "_").strip(" .")[:120].strip(" .")
     if not stem:
         stem = default
-    if stem.upper() in {
+    parts = stem.split(".", 1)
+    first_comp = parts[0].rstrip(" ").upper()
+    if first_comp in {
         "CON", "PRN", "AUX", "NUL",
+        "COM\u00b9", "COM\u00b2", "COM\u00b3",
+        "LPT\u00b9", "LPT\u00b2", "LPT\u00b3",
         *(f"COM{i}" for i in range(1, 10)),
         *(f"LPT{i}" for i in range(1, 10)),
     }:
-        stem = f"{stem}_doc"
+        if len(parts) == 2:
+            stem = f"{parts[0].rstrip(' ')}_doc.{parts[1]}"
+        else:
+            stem = f"{stem}_doc"
     return stem
 
 
