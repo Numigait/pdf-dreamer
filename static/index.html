@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PDF Dreamer</title>
+  <link rel="icon" type="image/png" sizes="24x24" href="/static/icon_24.png?v=4">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icon_32.png?v=4">
+  <link rel="icon" type="image/png" sizes="48x48" href="/static/icon_48.png?v=4">
+  <link rel="icon" type="image/png" sizes="64x64" href="/static/icon_64.png?v=4">
+  <link rel="icon" type="image/png" sizes="256x256" href="/static/icon_256.png?v=4">
+  <link rel="shortcut icon" href="/favicon.ico?v=4">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="/static/icon_48.png?v=4" alt="PDF Dreamer" class="brand-icon">
+        <span class="brand-title">PDF Dreamer</span>
+        <span class="brand-sep" aria-hidden="true"></span>
+        <span class="brand-sub" title="Serveur local 127.0.0.1 uniquement, hors ligne">Hors ligne</span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Modules">
+        <button type="button" class="tab-btn is-active" data-tab="redact" id="tabBtnRedact">Caviarder</button>
+        <button type="button" class="tab-btn" data-tab="pages" id="tabBtnPages">Pages</button>
+        <button type="button" class="tab-btn" data-tab="annotate" id="tabBtnAnnotate">Annoter</button>
+        <button type="button" class="tab-btn" data-tab="tools" id="tabBtnTools">Outils</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <input type="file" id="fileOpenInput" accept=".pdf,application/pdf" hidden>
+        <input type="file" id="fileMergeInput" accept=".pdf,application/pdf" multiple hidden>
+        <input type="file" id="fileImagesInput" accept=".png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp" multiple hidden>
+        <input type="file" id="fileOfficeInput" accept=".docx,.xlsx,.pptx,.odt,.ods,.odp" hidden>
+
+        <button type="button" class="btn btn-secondary" id="btnOpenDoc">Ouvrir</button>
+        <button type="button" class="btn btn-secondary" id="btnScrubMeta" disabled title="Supprimer auteur, titre, XMP, signets, pièces jointes et JavaScript">Purger métadonnées</button>
+
+        <span class="action-sep" aria-hidden="true"></span>
+
+        <button type="button" class="btn btn-primary" id="btnSaveDefault" disabled title="Enregistrer un nouveau fichier dans Bureau\PDF Dreamer sans écraser">Enregistrer</button>
+        <button type="button" class="btn btn-secondary" id="btnSaveAs" disabled title="Choisir le dossier de sortie sans écraser l'original">Enregistrer sous…</button>
+
+        <span class="action-sep" aria-hidden="true"></span>
+
+        <button type="button" class="btn btn-ghost-danger" id="btnCloseDoc" disabled title="Vider le document de la mémoire">Fermer</button>
+        <button type="button" class="btn btn-secondary" id="btnToggleTheme" title="Changer de thème">Thème clair</button>
+      </div>
+    </header>
+
+    <!-- Document Status Strip -->
+    <div class="doc-strip" id="docStrip" hidden>
+      <div class="doc-strip-left">
+        <strong id="docNameLabel">document.pdf</strong>
+        <span class="strip-sep">·</span>
+        <span class="meta-item" id="docPagesChip">0 page</span>
+        <span class="strip-sep">·</span>
+        <span class="meta-item" id="docSizeChip">0 Ko</span>
+        <span class="meta-item meta-info" id="docFormChip" hidden>· 0 champ</span>
+        <span class="meta-item meta-warn" id="docMetaWarn" hidden>· Métadonnées présentes</span>
+        <span class="meta-item meta-info" id="docScanChip" hidden>· Scan (OCR disponible)</span>
+        <span class="meta-item meta-dirty" id="docDirtyChip" hidden>· Non enregistré</span>
+      </div>
+      <div class="doc-strip-right">
+        <span class="muted-text" id="outputDirHint">Dossier : Bureau\PDF Dreamer</span>
+      </div>
+    </div>
+
+    <!-- Empty Dropzone State -->
+    <main class="empty-stage" id="emptyStage">
+      <div class="drop-card" id="dropZone">
+        <div class="drop-head">
+          <img src="/static/icon_48.png?v=4" alt="PDF Dreamer" class="drop-icon">
+          <h1>Ouvrir ou convertir un document</h1>
+        </div>
+        <p class="drop-sub">Glisse un PDF, des images (PNG/JPEG) ou un document Office (.docx, .xlsx, .pptx) dans cette fenêtre. Traitement local en mémoire, sans historique ni écrasement de l'original.</p>
+        <div class="drop-actions">
+          <button type="button" class="btn btn-primary" id="btnEmptyOpen">Choisir un PDF</button>
+          <button type="button" class="btn btn-secondary" id="btnEmptyMerge">Fusionner plusieurs PDF</button>
+          <button type="button" class="btn btn-secondary" id="btnEmptyTools">Images / Office → PDF</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Workspace: Redaction Tab -->
+    <main class="workspace workspace-redact" id="viewRedact" hidden>
+      <aside class="thumb-rail" id="redactThumbRail" aria-label="Vignettes des pages"></aside>
+
+      <section class="canvas-pane">
+        <div class="canvas-toolbar">
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnPrevPage" title="Page précédente">Préc.</button>
+            <span class="page-counter" id="pageCounter">Page 1 / 1</span>
+            <button type="button" class="btn btn-sm" id="btnNextPage" title="Page suivante">Suiv.</button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnZoomOut" title="Dézoomer">−</button>
+            <span class="zoom-label" id="zoomLabel">100 %</span>
+            <button type="button" class="btn btn-sm" id="btnZoomIn" title="Zoomer">+</button>
+            <button type="button" class="btn btn-sm" id="btnZoomFit">Ajuster</button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnUndoZone" disabled title="Annuler la dernière action (Ctrl+Z)">Annuler</button>
+            <button type="button" class="btn btn-sm btn-ghost-danger" id="btnClearPageZones" disabled>Effacer la page</button>
+          </div>
+        </div>
+
+        <div class="canvas-scroll" id="canvasScroll">
+          <div class="page-stage" id="pageStage">
+            <img id="pageImage" alt="Aperçu de page PDF" draggable="false">
+            <div class="overlay-layer" id="overlayLayer" title="Cliquer-glisser pour tracer une zone à caviarder"></div>
+          </div>
+        </div>
+
+        <div class="canvas-tip">
+          Tracer : cliquer-glisser · Ajuster : déplacer ou étirer par les poignées · Retirer : Suppr · Annuler : Ctrl+Z
+        </div>
+      </section>
+
+      <aside class="inspector-pane">
+        <section class="panel-section">
+          <h2 class="panel-title">Recherche &amp; détection</h2>
+          <div class="field-row">
+            <input type="text" id="searchQueryInput" class="input" placeholder="Texte exact à masquer…">
+          </div>
+          <div class="pattern-grid">
+            <label class="chk"><input type="checkbox" class="pat-chk" value="iban"> IBAN</label>
+            <label class="chk"><input type="checkbox" class="pat-chk" value="email"> E-mail</label>
+            <label class="chk"><input type="checkbox" class="pat-chk" value="phone"> Téléphone</label>
+            <label class="chk"><input type="checkbox" class="pat-chk" value="nir"> NIR (Sécu)</label>
+            <label class="chk"><input type="checkbox" class="pat-chk" value="siret"> SIRET</label>
+            <label class="chk"><input type="checkbox" class="pat-chk" value="card"> Carte bancaire</label>
+          </div>
+          <div class="options-row">
+            <label class="chk"><input type="checkbox" id="chkCaseSensitive"> Casse exacte</label>
+            <label class="chk"><input type="checkbox" id="chkUseOcr" checked> OCR Windows</label>
+            <select id="selectOcrLang" class="select-sm" aria-label="Langue OCR">
+              <option value="fr-FR">fr-FR</option>
+              <option value="en-US">en-US</option>
+              <option value="de-DE">de-DE</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-secondary btn-block" id="btnSearchZones">Rechercher et marquer</button>
+        </section>
+
+        <section class="panel-section panel-zones">
+          <div class="panel-head-row">
+            <h2 class="panel-title">Zones marquées (<span id="zonesCountLabel">0</span>)</h2>
+            <button type="button" class="btn-link" id="btnClearAllZones" disabled>Tout retirer</button>
+          </div>
+          <div class="zones-list" id="zonesList">
+            <p class="muted-text">Aucune zone tracée.</p>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <h2 class="panel-title">Caviardage &amp; export</h2>
+          <div class="options-col">
+            <div class="field-inline">
+              <label for="selectFillColor">Remplissage</label>
+              <select id="selectFillColor" class="select-sm">
+                <option value="black">Noir opaque</option>
+                <option value="white">Blanc opaque</option>
+              </select>
+            </div>
+            <div class="field-inline">
+              <label for="inputOverlayText">Libellé</label>
+              <input type="text" id="inputOverlayText" class="input input-sm" placeholder="Optionnel (ex. [CAVIARDÉ])" maxlength="32">
+            </div>
+            <label class="chk"><input type="checkbox" id="chkPurgeMeta" checked> Purger métadonnées, XMP, signets &amp; annexes</label>
+            <label class="chk"><input type="checkbox" id="chkFlatten"> Mode blindé (aplatir en image 220 DPI)</label>
+            <div class="field-inline" id="flattenScopeRow" hidden>
+              <label for="selectFlattenScope">Portée</label>
+              <select id="selectFlattenScope" class="select-sm">
+                <option value="redacted_pages">Pages caviardées</option>
+                <option value="all_pages">Toutes les pages</option>
+              </select>
+            </div>
+          </div>
+          <button type="button" class="btn btn-danger btn-block" id="btnApplyRedaction" disabled>
+            Appliquer le caviardage (0)
+          </button>
+        </section>
+
+        <section class="panel-section proof-card" id="proofCard" hidden>
+          <div class="panel-head-row">
+            <h2 class="panel-title" id="proofTitle">Contrôle zéro résidu</h2>
+            <span class="proof-badge" id="proofBadge">OK</span>
+          </div>
+          <ul class="proof-list" id="proofList"></ul>
+          <div class="proof-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btnProofSaveDefault">Enregistrer (Bureau)</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnProofSaveAs">Enregistrer sous…</button>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Workspace: Pages Tab -->
+    <main class="workspace workspace-pages" id="viewPages" hidden>
+      <div class="pages-toolbar">
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-sm" id="btnSelectAllPages">Tout sélectionner</button>
+          <button type="button" class="btn btn-sm" id="btnDeselectPages">Désélectionner</button>
+          <span class="muted-text" id="pagesSelectionCount">0 sélectionnée</span>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-sm" id="btnRotateLeft" disabled>Pivoter -90°</button>
+          <button type="button" class="btn btn-sm" id="btnRotateRight" disabled>Pivoter +90°</button>
+          <button type="button" class="btn btn-sm btn-ghost-danger" id="btnDeleteSelectedPages" disabled>Supprimer</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnApplyPagePlan" disabled>Appliquer modifications</button>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnExtractPages" disabled>Extraire sélection</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnOpenMergeModal">Fusionner…</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnOpenSplitModal">Découper…</button>
+        </div>
+      </div>
+
+      <div class="pages-grid" id="pagesGrid"></div>
+    </main>
+
+    <!-- Workspace: Annotations & Forms Tab -->
+    <main class="workspace workspace-redact" id="viewAnnotate" hidden>
+      <aside class="thumb-rail" id="annotThumbRail" aria-label="Vignettes annotations"></aside>
+
+      <section class="canvas-pane">
+        <div class="canvas-toolbar">
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnAnnotPrevPage" title="Page précédente">Préc.</button>
+            <span class="page-counter" id="annotPageCounter">Page 1 / 1</span>
+            <button type="button" class="btn btn-sm" id="btnAnnotNextPage" title="Page suivante">Suiv.</button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnAnnotZoomOut" title="Dézoomer">−</button>
+            <span class="zoom-label" id="annotZoomLabel">100 %</span>
+            <button type="button" class="btn btn-sm" id="btnAnnotZoomIn" title="Zoomer">+</button>
+            <button type="button" class="btn btn-sm" id="btnAnnotZoomFit">Ajuster</button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm" id="btnAnnotUndo" disabled title="Annuler (Ctrl+Z)">Annuler</button>
+            <button type="button" class="btn btn-sm btn-ghost-danger" id="btnAnnotClearPage" disabled>Effacer la page</button>
+          </div>
+        </div>
+
+        <div class="canvas-scroll" id="annotCanvasScroll">
+          <div class="page-stage" id="annotPageStage">
+            <img id="annotPageImage" alt="Aperçu PDF pour annotations" draggable="false">
+            <div class="overlay-layer tool-select" id="annotOverlayLayer"></div>
+          </div>
+        </div>
+
+        <div class="canvas-tip">
+          Formulaire : remplir directement les champs · Surligner : tracer un rectangle · Texte libre / Note : cliquer ou déplacer · Suppr : retirer
+        </div>
+      </section>
+
+      <aside class="inspector-pane">
+        <section class="panel-section">
+          <h2 class="panel-title">Outil &amp; saisie</h2>
+          <div class="tool-grid-2">
+            <button type="button" class="btn btn-sm tool-btn is-active" id="toolBtnSelect" data-tool="select">Formulaire / Sélect.</button>
+            <button type="button" class="btn btn-sm tool-btn" id="toolBtnHighlight" data-tool="highlight">Surligner</button>
+            <button type="button" class="btn btn-sm tool-btn" id="toolBtnFreetext" data-tool="freetext">Texte libre</button>
+            <button type="button" class="btn btn-sm tool-btn" id="toolBtnNote" data-tool="note">Commentaire</button>
+          </div>
+          <div class="toolbar-group">
+            <span class="muted-text">Rapide :</span>
+            <button type="button" class="btn btn-sm" id="btnQuickCheck" title="Placer une coche ✓ au prochain clic">Cocher ✓</button>
+            <button type="button" class="btn btn-sm" id="btnQuickCross" title="Placer une croix ✗ au prochain clic">Croix ✗</button>
+          </div>
+
+          <div class="options-col" id="optHighlightGroup" hidden>
+            <div class="field-inline">
+              <label for="selectHighlightColor">Couleur</label>
+              <select id="selectHighlightColor" class="select-sm">
+                <option value="yellow">Jaune</option>
+                <option value="green">Vert</option>
+                <option value="blue">Bleu</option>
+                <option value="pink">Rose</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="options-col" id="optFreetextGroup" hidden>
+            <textarea id="inputAnnotText" class="textarea" rows="2" placeholder="Texte libre à poser sur la page…" maxlength="1000"></textarea>
+            <div class="options-row">
+              <div class="field-inline">
+                <label for="selectAnnotFontSize">Taille</label>
+                <select id="selectAnnotFontSize" class="select-sm">
+                  <option value="10">10 pt</option>
+                  <option value="12" selected>12 pt</option>
+                  <option value="14">14 pt</option>
+                  <option value="16">16 pt</option>
+                  <option value="20">20 pt</option>
+                  <option value="24">24 pt</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="selectAnnotTextColor">Encre</label>
+                <select id="selectAnnotTextColor" class="select-sm">
+                  <option value="black">Noir</option>
+                  <option value="blue">Bleu</option>
+                  <option value="red">Rouge</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="options-col" id="optNoteGroup" hidden>
+            <textarea id="inputNoteText" class="textarea" rows="2" placeholder="Commentaire à épingler au clic…" maxlength="1000"></textarea>
+          </div>
+        </section>
+
+        <section class="panel-section panel-zones">
+          <div class="panel-head-row">
+            <h2 class="panel-title">Annotations (<span id="annotCountLabel">0</span>)</h2>
+            <button type="button" class="btn-link" id="btnClearAllAnnots" disabled>Tout retirer</button>
+          </div>
+          <div class="zones-list" id="annotList">
+            <p class="muted-text">Aucune annotation en attente.</p>
+          </div>
+          <p class="muted-text" id="formFieldsStatus">Aucun champ de formulaire natif.</p>
+        </section>
+
+        <section class="panel-section">
+          <h2 class="panel-title">Validation &amp; figeage</h2>
+          <label class="chk">
+            <input type="checkbox" id="chkAnnotFlatten">
+            Figer / aplatir définitivement (empêche toute modification)
+          </label>
+          <button type="button" class="btn btn-primary btn-block" id="btnApplyAnnot" disabled>
+            Appliquer sur le PDF
+          </button>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Workspace: Tools & Conversions Tab -->
+    <main class="workspace workspace-tools" id="viewTools" hidden>
+      <div class="tools-container">
+        <div class="tools-banner" id="toolsNeedDocBanner" hidden>
+          Aucun PDF ouvert en mémoire : les conversions Images → PDF et Office → PDF ci-dessous restent disponibles.
+        </div>
+
+        <div class="tools-grid">
+          <!-- Card 1: Compression -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">Compression PDF</h2>
+            <p class="muted-text">Allège le poids du PDF ouvert tout en conservant le texte sélectionnable.</p>
+            <div class="field-inline">
+              <label for="selectCompressLevel">Niveau</label>
+              <select id="selectCompressLevel" class="select-sm">
+                <option value="lossless">Sans perte structurelle</option>
+                <option value="balanced" selected>Équilibré (150 DPI, JPEG 75)</option>
+                <option value="web">Léger / Web (110 DPI, JPEG 55)</option>
+              </select>
+            </div>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-primary" id="btnCompressPdf" disabled>Compresser le PDF</button>
+            </div>
+            <div class="stats-box" id="compressStatsBox" hidden></div>
+          </section>
+
+          <!-- Card 2: AES-256 Protection -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">Protection par mot de passe (AES-256)</h2>
+            <p class="muted-text">Crée un nouveau fichier chiffré sans modifier l'original ni conserver le mot de passe.</p>
+            <input type="password" id="inputProtectUserPw" class="input" placeholder="Mot de passe d'ouverture (requis)…" autocomplete="new-password" maxlength="128">
+            <input type="password" id="inputProtectConfirmPw" class="input" placeholder="Confirmer le mot de passe…" autocomplete="new-password" maxlength="128">
+            <input type="password" id="inputProtectOwnerPw" class="input" placeholder="Mot de passe propriétaire (optionnel)" autocomplete="new-password" maxlength="128">
+            <div class="options-row">
+              <label class="chk"><input type="checkbox" id="chkAllowPrint" checked> Autoriser l'impression</label>
+              <label class="chk"><input type="checkbox" id="chkAllowCopy"> Autoriser la copie de texte</label>
+            </div>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-primary" id="btnProtectDefault" disabled>Protéger (Bureau)</button>
+              <button type="button" class="btn btn-secondary" id="btnProtectSaveAs" disabled>Protéger sous…</button>
+            </div>
+          </section>
+
+          <!-- Card 3: PDF -> Images -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">PDF → Images (PNG / JPEG)</h2>
+            <p class="muted-text">Exporte toutes les pages ou une plage choisie vers le Bureau ou en archive ZIP.</p>
+            <div class="options-row">
+              <select id="selectExportImgFmt" class="select-sm" aria-label="Format image">
+                <option value="png">PNG</option>
+                <option value="jpeg">JPEG</option>
+              </select>
+              <select id="selectExportImgDpi" class="select-sm" aria-label="Résolution">
+                <option value="150" selected>150 DPI</option>
+                <option value="200">200 DPI</option>
+                <option value="300">300 DPI</option>
+              </select>
+              <select id="selectExportImgDest" class="select-sm" aria-label="Destination">
+                <option value="default_folder">Dossier Bureau</option>
+                <option value="zip_download">Archive ZIP</option>
+              </select>
+            </div>
+            <div class="field-row-inline">
+              <input type="text" id="inputExportImgRanges" class="input input-sm" placeholder="Pages optionnelles (ex. 1-3, 5)">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnExportImages" disabled>Exporter images</button>
+            </div>
+          </section>
+
+          <!-- Card 4: PDF -> Plain Text -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">PDF → Texte (.txt UTF-8)</h2>
+            <p class="muted-text">Extrait le texte du PDF ouvert (avec lecture optique OCR Windows si scanné).</p>
+            <div class="options-row">
+              <label class="chk"><input type="checkbox" id="chkExportTxtOcr"> OCR Windows (scans)</label>
+              <select id="selectExportTxtLang" class="select-sm" aria-label="Langue OCR texte">
+                <option value="fr-FR">fr-FR</option>
+                <option value="en-US">en-US</option>
+                <option value="de-DE">de-DE</option>
+              </select>
+            </div>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnExportTxtDefault" disabled>Enregistrer .txt</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnExportTxtSaveAs" disabled>Enregistrer sous…</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnExportTxtCopy" disabled>Extraire / Copier</button>
+            </div>
+            <textarea id="txtExportPreview" class="textarea textarea-mono" rows="4" readonly placeholder="Aperçu du texte extrait…"></textarea>
+          </section>
+
+          <!-- Card 5: Images -> PDF -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">Images → PDF</h2>
+            <p class="muted-text">Assemble une ou plusieurs images (PNG, JPEG, BMP) en un PDF chargé dans l'éditeur.</p>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-primary" id="btnConvertImages">Choisir des images…</button>
+            </div>
+          </section>
+
+          <!-- Card 6: Office -> PDF -->
+          <section class="tool-card">
+            <h2 class="tool-card-title">Office → PDF (LibreOffice local)</h2>
+            <p class="muted-text">Convertit .docx, .xlsx, .pptx, .odt, .ods, .odp sans Internet ; fichiers temporaires détruits aussitôt.</p>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-primary" id="btnConvertOffice">Choisir un fichier Office…</button>
+              <span class="muted-text" id="libreOfficeStatus">LibreOffice local : vérification…</span>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Confirmation & Tool Modals -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <h3 id="modalTitle">Confirmation</h3>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Banner -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
